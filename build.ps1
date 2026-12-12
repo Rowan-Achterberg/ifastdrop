@@ -41,7 +41,9 @@ if (-not $SkipTests) {
     if ($LASTEXITCODE -ne 0) { throw "自测没通过，先别打包。" }
 }
 
-$version = (& $python -c "import re,pathlib; print(re.search(r'__version__ = \`"([^\`"]+)\`"', pathlib.Path('ifastdrop/__init__.py').read_text(encoding='utf-8')).group(1))")
+# 直接 import，别在 PowerShell 里写带引号的正则，转义会被解析器切坏
+$version = (& $python -c "import ifastdrop; print(ifastdrop.__version__)")
+if (-not $version) { throw "读不到版本号。" }
 Write-Host "==> 打包 iFastDrop $version ($arch)" -ForegroundColor Cyan
 
 # --collect-all pymobiledevice3：它有大量运行时才查找的子模块和数据文件，

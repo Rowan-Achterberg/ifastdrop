@@ -66,7 +66,10 @@ jobs:
         id: ver
         shell: pwsh
         run: |
-          $v = python -c "import re,pathlib; print(re.search(r'__version__ = \"([^\"]+)\"', pathlib.Path('ifastdrop/__init__.py').read_text(encoding='utf-8')).group(1))"
+          # 直接 import，不要在 PowerShell 里写带引号的正则 ——
+          # 第一版用 re.search 配转义引号，被 PowerShell 的解析器切坏了
+          $v = python -c "import ifastdrop; print(ifastdrop.__version__)"
+          if (-not $v) { throw "读不到版本号" }
           echo "version=$v" >> $env:GITHUB_OUTPUT
           echo "版本 $v"
 
