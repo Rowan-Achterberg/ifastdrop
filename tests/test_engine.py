@@ -347,7 +347,44 @@ class EngineTests(unittest.TestCase):
 
         result = asyncio.run(drive())
         self.assertLess(result.bytes_done, 48 * 1024 * 1024)
-        print(f"  取消生效：只写了 {result.bytes_done / 1024 / 1024:.1f} MB 就停了")
+        # 取消留下的是一个大小正确、内容有空洞的文件（ftruncate 预占了大小），
+        # 目录里看着和正常文件一模一样，播放器却解析不了 —— 必须删掉
+        self.assertNotIn("/Downloads/cancelme.bin", self.store)
+        self.assertEqual(result.discarded, 1)
+        print(
+            f"  取消生效：只写了 {result.bytes_done / 1024 / 1024:.1f} MB 就停了，"
+            "半截文件已删除"
+        )
+
+    def test_failed_file_leaves_no_half_written_remnant(self):
+        """出错的文件也不能把半截内容留在设备上。"""
+        src = self._make_file("broken.bin", 16 * 1024 * 1024)
+        jobs = engine.build_jobs([str(src)], "/Downloads")
+
+        calls = {"n": 0}
+        original = FakeAfc.pwrite
+
+        async def flaky(self_, handle, data, offset, chunk_size):
+            calls["n"] += 1
+            if calls["n"] > 4:
+                raise RuntimeError("设备写入失败")
+            await original(self_, handle, data, offset, chunk_size)
+
+        FakeAfc.pwrite = flaky
+        try:
+            eng = engine.TransferEngine(
+                lockdown=None,
+                target=Target(TargetKind.MEDIA, "fake"),
+                profile=LinkProfile("t", 1 << 20, 4, 1, 1),
+            )
+            result = asyncio.run(eng.run(jobs))
+        finally:
+            FakeAfc.pwrite = original
+
+        self.assertEqual(len(result.failures), 1)
+        self.assertNotIn("/Downloads/broken.bin", self.store)
+        self.assertEqual(result.discarded, 1)
+        print("  写入出错：半截文件未留在设备上")
 
 
 

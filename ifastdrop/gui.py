@@ -813,6 +813,10 @@ class MainWindow(QMainWindow):
             f"{human_bytes(progress.bytes_done)}，耗时 {human_duration(progress.elapsed)}，"
             f"平均 {avg:.1f} MB/s"
         )
+        if progress.discarded:
+            # 半截文件已经删掉了，但必须说出来 —— 否则用户只会发现
+            # 手机上比预期少了几个文件，却不知道少在哪
+            summary += f"（{progress.discarded} 个未传完的文件已删除）"
         self.stat_label.setText(summary)
         self.signals.status.emit(summary)
         self.reload_listing()

@@ -79,6 +79,8 @@ class Progress:
     current: str = ""
     elapsed: float = 0.0
     failures: list[Failure] = field(default_factory=list)
+    #: 因取消或出错而被删掉的半截文件数
+    discarded: int = 0
 
     @property
     def percent(self) -> float:
@@ -297,10 +299,14 @@ class TransferEngine:
             if self._cancelled:
                 continue
             try:
-                await self._send_one(job, afc, executor, loop)
+                complete = await self._send_one(job, afc, executor, loop)
+                if not complete:
+                    # 取消导致的半截文件：大小是对的，内容有空洞，必须删掉
+                    await self._discard_partial(afc, job)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # 单个文件失败不该让整批崩掉
+                await self._discard_partial(afc, job)
                 async with self._lock:
                     self._progress.failures.append(Failure(job, repr(exc)))
             finally:
@@ -314,16 +320,29 @@ class TransferEngine:
         afc: AfcService,
         executor: ThreadPoolExecutor,
         loop: asyncio.AbstractEventLoop,
-    ) -> None:
+    ) -> bool:
+        """传一个文件。返回是否完整写完。"""
         chunk = self.profile.chunk_size
         is_large = self._use_pwrite and job.size > chunk * LARGE_FILE_FACTOR
 
         if not is_large:
-            await self._send_small(job, afc, executor, loop)
-            return
+            return await self._send_small(job, afc, executor, loop)
 
         async with self._large_slots:
-            await self._send_large(job, afc, executor, loop)
+            return await self._send_large(job, afc, executor, loop)
+
+    async def _discard_partial(self, afc: AfcService, job: Job) -> None:
+        """删掉没写完的远端文件。
+
+        大文件是先 ftruncate 占好整个大小再并发写入的，所以中途取消或出错时，
+        设备上会留下一个**大小完全正确、内容带空洞**的文件 ——
+        目录列表里看着和正常文件毫无区别，播放器却解析不了。
+        与其留一个假装完整的文件，不如删掉：至少用户知道它没传成。
+        """
+        with contextlib.suppress(Exception):
+            await afc.rm(job.remote_path)
+        async with self._lock:
+            self._progress.discarded += 1
 
     async def _send_small(
         self,
@@ -331,7 +350,7 @@ class TransferEngine:
         afc: AfcService,
         executor: ThreadPoolExecutor,
         loop: asyncio.AbstractEventLoop,
-    ) -> None:
+    ) -> bool:
         """小文件：整体读进来一次写完。瓶颈是往返，靠 worker 数量并发摊薄。"""
         await self._chunk_slots.acquire()
         try:
@@ -343,6 +362,7 @@ class TransferEngine:
             finally:
                 await afc.fclose(handle)
             await self._add_bytes(len(data))
+            return True
         finally:
             self._chunk_slots.release()
 
@@ -352,7 +372,7 @@ class TransferEngine:
         afc: AfcService,
         executor: ThreadPoolExecutor,
         loop: asyncio.AbstractEventLoop,
-    ) -> None:
+    ) -> bool:
         """大文件：``depth`` 条独立的「读一块 → 写一块」流水线并行跑。
 
         每条流水线有自己的文件句柄，按块号定位读取，所以读盘也是并行的 ——
@@ -373,6 +393,7 @@ class TransferEngine:
 
         counter = itertools.count()
         errors: list[BaseException] = []
+        written_chunks = 0
 
         def read_at(fh, offset: int, size: int) -> bytes:
             # 裸 FileIO 允许短读，所以要循环补满
@@ -386,6 +407,7 @@ class TransferEngine:
             return bytes(buf)
 
         async def pipeline() -> None:
+            nonlocal written_chunks
             try:
                 fh = open(job.local_path, "rb", buffering=0)  # noqa: SIM115
             except BaseException as exc:  # noqa: BLE001
@@ -409,6 +431,7 @@ class TransferEngine:
                             return
                         await afc.pwrite(handle, data, offset, chunk_size=len(data))
                         await self._add_bytes(len(data))
+                        written_chunks += 1
                     except BaseException as exc:  # noqa: BLE001
                         errors.append(exc)
                         return
@@ -425,6 +448,10 @@ class TransferEngine:
 
         if errors:
             raise errors[0]
+
+        # 每一块都写到了才算完整。取消会让流水线提前退出，
+        # 这时文件大小是对的（ftruncate 占好了），内容却有空洞。
+        return written_chunks == total_chunks
 
     async def _add_bytes(self, count: int) -> None:
         now = time.perf_counter()
@@ -460,6 +487,7 @@ class TransferEngine:
                     current=self._progress.current,
                     elapsed=self._progress.elapsed,
                     failures=list(self._progress.failures),
+                    discarded=self._progress.discarded,
                 )
             on_progress(snapshot)
 
