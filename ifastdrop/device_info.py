@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+import os
+import platform
 from dataclasses import dataclass
 
 #: USB 2 链路在 AFC 协议上的实测可达上限（MB/s），用于判定实测结果是否已接近饱和
@@ -23,6 +25,43 @@ USB2_PRACTICAL_CEILING_MBPS = 48.0
 
 #: 超过这个实测速度，基本可以确定走的是 USB 3 链路
 USB3_DETECTION_THRESHOLD_MBPS = 60.0
+
+
+def host_is_arm64() -> bool:
+    """这台电脑的 CPU 是不是 ARM64。
+
+    注意区分两件事：本进程的架构，和机器的架构。x64 程序在 ARM64 Windows 上
+    会被模拟执行，这时 ``platform.machine()`` 返回 AMD64 —— 问的是机器，
+    所以还要看环境变量。几个来源取并集，判断用途足够了。
+    """
+    if platform.machine().upper() in ("ARM64", "AARCH64"):
+        return True
+    for key in ("PROCESSOR_ARCHITEW6432", "PROCESSOR_ARCHITECTURE"):
+        if "ARM" in os.environ.get(key, "").upper():
+            return True
+    return "ARM" in os.environ.get("PROCESSOR_IDENTIFIER", "").upper()
+
+
+def process_arch() -> str:
+    """本进程的架构，用来在界面上标明装的是哪个包。"""
+    machine = platform.machine().upper()
+    if machine in ("ARM64", "AARCH64"):
+        return "arm64"
+    if machine in ("AMD64", "X86_64"):
+        return "amd64"
+    return machine.lower() or "unknown"
+
+
+#: ARM64 Windows 上的已知障碍。这一段必须说清楚，否则用户会以为是本程序的问题。
+ARM64_DRIVER_WARNING = (
+    "检测到这是一台 ARM64 架构的 Windows 电脑。\n\n"
+    "本程序只是连接 Apple 的 usbmux 服务（127.0.0.1:27015），"
+    "所以程序自身是 amd64 还是 arm64 并不影响能否读到 iPhone。\n"
+    "真正的障碍在 Apple 的 USB 内核驱动：它只有 x64 版本，"
+    "而 Windows 的驱动不能被模拟执行 —— 用户态程序可以，驱动不行。\n\n"
+    "已有不少 ARM64 Windows 上 iPhone 无法被识别的报告。如果「Apple 设备」"
+    "应用本身也看不到你的 iPhone，那就是驱动层的问题，换本程序的任何版本都没用。"
+)
 
 
 @dataclass(frozen=True)

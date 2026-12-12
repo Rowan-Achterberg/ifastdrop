@@ -88,6 +88,33 @@ depth=16   写入阶段  37 ms   平均并发 8.5   648 MB/s      → 9.6×
 
 ---
 
+## 安装
+
+到 [Releases](https://github.com/Rowan-Achterberg/ifastdrop/releases) 下载，**两个安装包按架构选一个**：
+
+| 文件 | 适用机器 |
+|---|---|
+| `iFastDrop-x.y.z-amd64-setup.exe` | 普通 Intel / AMD 电脑（绝大多数情况） |
+| `iFastDrop-x.y.z-arm64-setup.exe` | 骁龙 / ARM 芯片的电脑（Surface Pro ARM 等） |
+
+不确定自己是哪种：**设置 → 系统 → 系统信息 → 系统类型**。
+装错架构的话安装程序会直接拒绝并说明原因，不会装上去再崩。
+
+默认装到当前用户，不需要管理员权限；向导里可以改成给所有人装。
+
+### ARM64 电脑请先看这段
+
+**程序自身是 amd64 还是 arm64，不影响能不能读到 iPhone。** 本程序只是连接
+Apple 的 usbmux 服务（`127.0.0.1:27015`），纯用户态 TCP 客户端。
+
+真正的障碍在 Apple 的 USB 内核驱动：**它只有 x64 版本，而 Windows 的驱动
+不能被模拟执行**——用户态程序可以，驱动不行。已经有不少 ARM64 Windows 上
+iPhone 完全无法被识别的报告。
+
+所以在 ARM 机器上：先确认「Apple 设备」应用本身能不能看到你的 iPhone。
+看不到的话，装本程序的哪个版本都没用，这不是本程序能解决的层面。
+arm64 包的意义只是原生运行（启动更快、省电），不是解决识别问题。
+
 ## 准备工作
 
 1. **装 Apple Devices（或 iTunes）**。iPhone 的 USB 驱动和 usbmux 服务由 Apple 提供，
@@ -97,20 +124,33 @@ depth=16   写入阶段  37 ms   平均并发 8.5   648 MB/s      → 9.6×
 3. 想跑 USB 3 速度的话，确认是 Pro 机型 **且** 用的是 10 Gb/s 的线。
 4. 别接 USB hub、别用前置面板口，直插主板后置 USB 口。
 
-## 跑起来
-
-直接运行：
+## 从源码运行
 
 ```powershell
 python -m pip install -r requirements.txt
 python -m ifastdrop
 ```
 
-打包成 exe：
+## 自己打包
 
 ```powershell
-.\build.ps1          # 产物在 dist\iFastDrop.exe
+.\build.ps1              # 只打 exe
+.\build.ps1 -Installer   # 连安装包一起（需要 Inno Setup 6.3+）
 ```
+
+**架构不是参数**：PyInstaller 不能交叉编译，打出来的架构就是当前 Python 的架构。
+要同时拿到两个架构的安装包，推一个 tag 让 CI 做：
+
+```powershell
+git tag v1.0.0 && git push origin v1.0.0
+```
+
+`.github/workflows/build-installers.yml` 会在 `windows-latest` 和
+`windows-11-arm` 上各跑一遍，产出两个安装包并发布到 Releases。
+两个 job 互不牵连，一个挂了另一个照样出包。
+
+图标由 `installer/make_icon.py` 用 cairo 矢量绘制生成，已经随仓库提交
+（`ifastdrop/app.ico`），CI 不需要再装 cairo。改图标才需要重新跑它。
 
 ## 命令行
 

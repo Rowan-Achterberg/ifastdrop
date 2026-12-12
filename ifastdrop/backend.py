@@ -34,7 +34,12 @@ from pymobiledevice3.services.afc import AfcService
 from pymobiledevice3.services.house_arrest import HouseArrestService
 from pymobiledevice3.services.installation_proxy import InstallationProxyService
 
-from .device_info import UsbVerdict, verdict_from_product_type
+from .device_info import (
+    ARM64_DRIVER_WARNING,
+    UsbVerdict,
+    host_is_arm64,
+    verdict_from_product_type,
+)
 
 #: 媒体目录里值得直接列出来的常用子目录
 MEDIA_SHORTCUTS = ["/DCIM", "/Downloads", "/Books", "/Recordings", "/PublicStaging"]
@@ -54,7 +59,12 @@ class UsbmuxUnavailable(RuntimeError):
     """usbmux 服务不可用。带上可操作的中文说明。"""
 
     def __init__(self) -> None:
-        super().__init__(USBMUXD_MISSING_HINT)
+        message = USBMUXD_MISSING_HINT
+        # ARM64 上多半不是没装，而是驱动装不上。不提这一句的话，
+        # 用户会反复重装 Apple Devices 而毫无进展。
+        if host_is_arm64():
+            message = f"{message}\n\n{ARM64_DRIVER_WARNING}"
+        super().__init__(message)
 
 
 class TargetKind(Enum):

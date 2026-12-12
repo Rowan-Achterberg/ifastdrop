@@ -1,0 +1,137 @@
+name: 构建安装包
+
+# 打 tag（v1.0.0 这种）时自动出两个安装包并发布 Release；
+# 也可以在 Actions 页面手动触发，只拿构建产物不发布。
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    # 一个架构挂了不要连累另一个 —— arm64 runner 比 amd64 新，更容易出意外
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: windows-latest
+          - arch: arm64
+            # Windows arm64 标准 runner 自 2026-01 起private 仓库也能用
+            runner: windows-11-arm
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          # 不指定 architecture，跟随 runner 本身的架构：
+          # 在 windows-11-arm 上拿到的就是原生 arm64 的 Python，
+          # PyInstaller 据此产出 arm64 的 exe（它不能交叉编译）
+          python-version: "3.12"
+
+      - name: 确认解释器架构
+        shell: pwsh
+        run: |
+          python -c "import platform, sys; print(sys.version); print('machine =', platform.machine())"
+          $m = python -c "import platform; print(platform.machine().lower())"
+          $want = if ('${{ matrix.arch }}' -eq 'arm64') { 'arm64' } else { 'amd64' }
+          if ($m -ne $want) {
+            throw "解释器架构是 $m，期望 $want。PyInstaller 不能交叉编译，继续下去会打出错误架构的包。"
+          }
+
+      - name: 安装依赖
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pyinstaller
+
+      - name: 跑自测
+        shell: pwsh
+        run: python tests\test_engine.py
+
+      - name: 读取版本号
+        id: ver
+        shell: pwsh
+        run: |
+          $v = python -c "import re,pathlib; print(re.search(r'__version__ = \"([^\"]+)\"', pathlib.Path('ifastdrop/__init__.py').read_text(encoding='utf-8')).group(1))"
+          echo "version=$v" >> $env:GITHUB_OUTPUT
+          echo "版本 $v"
+
+      - name: 打包 exe
+        shell: pwsh
+        run: |
+          # --collect-all pymobiledevice3：它有一堆运行时才查找的子模块和数据文件，
+          # 不全量收集的话打出来的 exe 一跑就 ModuleNotFoundError
+          pyinstaller --noconfirm --clean --onefile --windowed `
+            --name iFastDrop `
+            --icon ifastdrop\app.ico `
+            --add-data "ifastdrop\app.ico;ifastdrop" `
+            --collect-all pymobiledevice3 `
+            --collect-submodules construct `
+            --hidden-import ifastdrop.gui `
+            --distpath dist\${{ matrix.arch }} `
+            --workpath build\${{ matrix.arch }} `
+            --specpath build `
+            ifastdrop\__main__.py
+          if (-not (Test-Path "dist\${{ matrix.arch }}\iFastDrop.exe")) { throw "没生成 exe" }
+          "{0:N1} MB" -f ((Get-Item "dist\${{ matrix.arch }}\iFastDrop.exe").Length / 1MB)
+
+      - name: 装 Inno Setup
+        shell: pwsh
+        # ISCC 是 x86 程序，在 arm64 runner 上通过模拟执行，没问题
+        run: choco install innosetup -y --no-progress
+
+      - name: 生成安装包
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { $iscc = "$env:ProgramFiles\Inno Setup 6\ISCC.exe" }
+          if (-not (Test-Path $iscc)) { throw "找不到 ISCC.exe" }
+          & $iscc /DMyArch=${{ matrix.arch }} /DMyVersion=${{ steps.ver.outputs.version }} installer\iFastDrop.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup 编译失败" }
+          Get-ChildItem dist\*.exe | Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB,1)}}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: iFastDrop-${{ matrix.arch }}
+          path: dist\iFastDrop-*-setup.exe
+          if-no-files-found: error
+
+  release:
+    name: 发布 Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: 创建 Release 并上传两个安装包
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -la artifacts
+          gh release create "${GITHUB_REF_NAME}" artifacts/*.exe \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "iFastDrop ${GITHUB_REF_NAME}" \
+            --notes "两个独立安装包，按你的电脑架构选一个：
+
+          | 文件 | 适用 |
+          |---|---|
+          | \`iFastDrop-*-amd64-setup.exe\` | 普通 Intel / AMD 电脑（绝大多数） |
+          | \`iFastDrop-*-arm64-setup.exe\` | 骁龙 / ARM 芯片的电脑（Surface Pro ARM 等） |
+
+          不确定的话：设置 → 系统 → 系统信息 → 系统类型。
+
+          **安装前必须先装 Apple Devices（或 iTunes）**，iPhone 的 USB 驱动和 usbmux 服务由 Apple 提供，第三方替代不了。
+
+          **ARM64 电脑注意**：Apple 的 USB 驱动只有 x64 版本，而 Windows 驱动无法模拟执行，所以 ARM 机器上 iPhone 可能根本识别不了 —— 这跟装哪个包无关。先确认「Apple 设备」应用本身能看到你的 iPhone。"

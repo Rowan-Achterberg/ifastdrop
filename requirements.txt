@@ -1,2 +1,6 @@
-pymobiledevice3>=10.0.0
+# 代码是按 pymobiledevice3 11.x 的 async AFC 接口写的。
+# 10.x 之前的接口是同步的，11 之后的大版本也可能再改，所以锁在 11.x。
+pymobiledevice3>=11.0,<12
+
+# PySide6-Essentials 有 win_amd64 和 win_arm64 两种 wheel，两个架构都能原生打包。
 PySide6-Essentials>=6.7

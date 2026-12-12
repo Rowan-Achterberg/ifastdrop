@@ -32,11 +32,13 @@ from PySide6.QtWidgets import (
 )
 
 from . import backend
+from . import __version__
 from .aiobridge import AsyncRunner
 from .device_info import (
     PROFILES,
     LinkProfile,
     UsbVerdict,
+    process_arch,
     verdict_from_measurement,
 )
 from .engine import (
@@ -49,6 +51,25 @@ from .engine import (
 
 ROLE_IS_DIR = int(Qt.ItemDataRole.UserRole) + 1
 ROLE_NAME = int(Qt.ItemDataRole.UserRole) + 2
+
+
+def resource_path(name: str) -> Path:
+    """定位随程序分发的资源文件。
+
+    PyInstaller 的 onefile 会把内容解包到临时目录，并把路径放在 ``sys._MEIPASS``；
+    直接用 ``__file__`` 在 exe 里会指错地方。两种情形都要照顾到。
+    """
+    base = getattr(sys, "_MEIPASS", None)
+    if base:
+        bundled = Path(base) / "ifastdrop" / name
+        if bundled.exists():
+            return bundled
+    return Path(__file__).with_name(name)
+
+
+def app_icon() -> QIcon:
+    path = resource_path("app.ico")
+    return QIcon(str(path)) if path.exists() else QIcon()
 
 
 def human_bytes(value: float) -> str:
@@ -219,7 +240,10 @@ class RemoteList(QListWidget):
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("iFastDrop — 拖拽传文件到 iPhone")
+        # 标题里带上架构：分了 amd64 / arm64 两个安装包，
+        # 出问题时第一件要确认的事就是装的是哪个
+        self.setWindowTitle(f"iFastDrop {__version__} ({process_arch()}) — 拖拽传文件到 iPhone")
+        self.setWindowIcon(app_icon())
         self.resize(1080, 680)
 
         self.runner = AsyncRunner()
@@ -804,9 +828,7 @@ class MainWindow(QMainWindow):
 def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName("iFastDrop")
-    icon_path = Path(__file__).with_name("app.ico")
-    if icon_path.exists():
-        app.setWindowIcon(QIcon(str(icon_path)))
+    app.setWindowIcon(app_icon())
     window = MainWindow()
     window.show()
     return app.exec()
