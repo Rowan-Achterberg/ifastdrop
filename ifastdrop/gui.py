@@ -118,6 +118,7 @@ class DropZone(QFrame):
         self.setMinimumHeight(150)
         self._active = False
         self._enabled_for_drop = False
+        self._warning = ""
 
         layout = QVBoxLayout(self)
         layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -139,22 +140,36 @@ class DropZone(QFrame):
         self.subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.subtitle.setWordWrap(True)
 
+        self.warning_label = QLabel("")
+        self.warning_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.warning_label.setWordWrap(True)
+        self.warning_label.setVisible(False)
+
         layout.addWidget(self.icon)
         layout.addWidget(self.title)
         layout.addWidget(self.subtitle)
+        layout.addWidget(self.warning_label)
         self._restyle()
 
-    def set_ready(self, ready: bool, destination: str = "") -> None:
+    def set_ready(self, ready: bool, destination: str = "", warning: str = "") -> None:
         self._enabled_for_drop = ready
+        self._warning = warning
         if ready:
             self.subtitle.setText(f"将落到：{destination}")
         else:
             self.subtitle.setText("先连接 iPhone 并选好目标文件夹")
+        self.warning_label.setText(warning)
+        self.warning_label.setVisible(bool(warning))
         self._restyle()
 
     def _restyle(self) -> None:
         if self._active:
             border, bg, fg = "#2f80ed", "rgba(47,128,237,0.10)", "#2f80ed"
+        elif self._warning:
+            # 传得进去、但手机上任何 App 都看不到 —— 这是本工具最容易浪费
+            # 用户时间的一种「成功」。必须在拖之前就看见，
+            # 写在旁边的小字里没有用（真实反馈：用户传完才发现找不到）。
+            border, bg, fg = "#d9822b", "rgba(217,130,43,0.09)", "#8a5a1b"
         elif self._enabled_for_drop:
             border, bg, fg = "#b9c2cf", "rgba(0,0,0,0.015)", "#4a5565"
         else:
@@ -168,6 +183,9 @@ class DropZone(QFrame):
             }}
             QLabel {{ color: {fg}; background: transparent; }}
             """
+        )
+        self.warning_label.setStyleSheet(
+            "color:#8a5a1b; background:transparent; font-weight:600;"
         )
 
     # -- 拖放 -------------------------------------------------------------
@@ -619,8 +637,17 @@ class MainWindow(QMainWindow):
             item.setData(ROLE_NAME, entry.name)
             self.remote_list.addItem(item)
         self.up_btn.setEnabled(path not in ("/", ""))
-        self.drop_zone.set_ready(True, path)
-        self.signals.status.emit(f"{path} — {len(entries)} 项")
+
+        target = self.current_target()
+        warning = ""
+        if target is not None:
+            has_apps = any(t.kind is backend.TargetKind.APP for t in self.targets)
+            warning = backend.visibility_warning(target, path, has_apps)
+        self.drop_zone.set_ready(True, path, warning)
+
+        self.signals.status.emit(
+            f"{path} — {len(entries)} 项" + (f"　{warning}" if warning else "")
+        )
 
     def on_item_activated(self, item: QListWidgetItem) -> None:
         if not item.data(ROLE_IS_DIR):
@@ -674,6 +701,21 @@ class MainWindow(QMainWindow):
             return
 
         remote_dir = posixpath.join(self.cwd, subfolder) if subfolder else self.cwd
+
+        # 往手机上看不到的地方传，传完才发现白传 —— 拦一道
+        has_apps = any(t.kind is backend.TargetKind.APP for t in self.targets)
+        warning = backend.visibility_warning(target, remote_dir, has_apps)
+        if warning.startswith("⚠"):
+            answer = QMessageBox.warning(
+                self,
+                "这个位置 iPhone 上看不到",
+                f"{warning}\n\n目标：{remote_dir}\n\n仍然要传吗？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+
         profile = self.current_profile()
         jobs = build_jobs(paths, remote_dir)
         if not jobs:

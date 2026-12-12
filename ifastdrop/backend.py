@@ -210,6 +210,31 @@ async def open_afc(lockdown: LockdownServiceProvider, target: Target) -> AfcServ
     return service
 
 
+def visibility_warning(target: Target, path: str, has_app_targets: bool) -> str:
+    """这个落点+路径传进去之后，iPhone 上到底看不看得到。
+
+    媒体目录能写，但除了 DCIM 之外，写进去的东西在手机上**任何 App 都打不开** ——
+    传输会显示成功，文件确实在设备上，用户却永远找不到它。
+    这是本工具最容易浪费人时间的失败方式，所以要在拖之前就说。
+
+    返回空字符串表示没问题。
+    """
+    if target.kind is TargetKind.APP:
+        return ""
+
+    normalized = "/" + path.strip("/")
+    if normalized == "/DCIM" or normalized.startswith("/DCIM/"):
+        return "只有照片和视频可能被「照片」App 识别（取决于 iOS 版本），其他类型的文件放这里看不到。"
+
+    if has_app_targets:
+        return "⚠ 放这里 iPhone 上看不到。媒体目录除 DCIM 外，任何 App 都访问不到。请在上方「落点」里改选一个 App。"
+
+    return (
+        "⚠ 放这里 iPhone 上看不到，媒体目录除 DCIM 外任何 App 都访问不到。"
+        "手机上先装一个支持文件共享的 App（如 VLC、Documents），它就会出现在「落点」里。"
+    )
+
+
 @dataclass
 class Entry:
     name: str

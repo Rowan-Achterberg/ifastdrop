@@ -350,5 +350,38 @@ class EngineTests(unittest.TestCase):
         print(f"  取消生效：只写了 {result.bytes_done / 1024 / 1024:.1f} MB 就停了")
 
 
+
+class VisibilityTests(unittest.TestCase):
+    """媒体目录传得进去但手机上看不到，是最容易浪费用户时间的「成功」。"""
+
+    APP = Target(TargetKind.APP, "VLC", bundle_id="org.videolan.vlc-ios")
+    MEDIA = Target(TargetKind.MEDIA, "媒体目录")
+
+    def test_app_target_is_always_visible(self):
+        for path in ("/", "/Documents", "/Documents/影片"):
+            self.assertEqual(backend.visibility_warning(self.APP, path, True), "")
+
+    def test_media_non_dcim_is_warned(self):
+        for path in ("/Music/Downloads", "/Downloads", "/", "/Books"):
+            warning = backend.visibility_warning(self.MEDIA, path, True)
+            self.assertTrue(warning.startswith("⚠"), path)
+
+    def test_dcim_gets_a_milder_note(self):
+        for path in ("/DCIM", "/DCIM/100APPLE"):
+            warning = backend.visibility_warning(self.MEDIA, path, True)
+            self.assertFalse(warning.startswith("⚠"), path)
+            self.assertIn("照片", warning)
+
+    def test_dcim_prefix_is_not_matched_loosely(self):
+        # /DCIMX 不是 DCIM，别把它当成可见目录放过去
+        warning = backend.visibility_warning(self.MEDIA, "/DCIMX", True)
+        self.assertTrue(warning.startswith("⚠"))
+
+    def test_message_tells_user_to_install_an_app_when_none_exist(self):
+        warning = backend.visibility_warning(self.MEDIA, "/Music", False)
+        self.assertIn("装一个", warning)
+        with_apps = backend.visibility_warning(self.MEDIA, "/Music", True)
+        self.assertIn("落点", with_apps)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
