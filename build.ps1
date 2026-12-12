@@ -58,12 +58,25 @@ Write-Host "==> 打包 iFastDrop $version ($arch)" -ForegroundColor Cyan
     --hidden-import ifastdrop.gui `
     --distpath "dist\$arch" `
     --workpath "build\$arch" `
-    ifastdrop\__main__.py
+    run_ifastdrop.py
 
 $exe = "dist\$arch\iFastDrop.exe"
 if (-not (Test-Path $exe)) { throw "打包失败，没有生成 exe。" }
 $size = [math]::Round((Get-Item $exe).Length / 1MB, 1)
 Write-Host "    $exe  ($size MB)" -ForegroundColor Green
+
+# 源码能跑不等于 exe 能跑：入口脚本的导入方式、打包进去的资源文件，
+# 都只有真的运行产物才验得到
+Write-Host "==> 自检打出来的 exe" -ForegroundColor Cyan
+$env:IFASTDROP_SELFCHECK_OUT = "$PWD\selfcheck.txt"
+$proc = Start-Process -FilePath $exe -ArgumentList "--selfcheck" -PassThru -NoNewWindow
+if (-not $proc.WaitForExit(90000)) {
+    $proc.Kill()
+    throw "exe 启动后 90 秒没退出，多半卡在未捕获异常的对话框上。"
+}
+if ($proc.ExitCode -ne 0) { throw "exe 自检失败，退出码 $($proc.ExitCode)。" }
+Get-Content selfcheck.txt | ForEach-Object { Write-Host "    $_" }
+Remove-Item selfcheck.txt -ErrorAction SilentlyContinue
 
 if ($Installer) {
     Write-Host "==> 生成安装包" -ForegroundColor Cyan

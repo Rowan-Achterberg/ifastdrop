@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import posixpath
 import sys
 from pathlib import Path
@@ -34,6 +35,7 @@ from PySide6.QtWidgets import (
 from . import backend
 from . import __version__
 from .aiobridge import AsyncRunner
+from .console import enable_utf8_console
 from .device_info import (
     PROFILES,
     LinkProfile,
@@ -825,11 +827,43 @@ class MainWindow(QMainWindow):
         super().closeEvent(event)
 
 
-def main() -> int:
-    app = QApplication(sys.argv)
+def main(argv: list[str] | None = None) -> int:
+    enable_utf8_console()
+    args = list(sys.argv if argv is None else argv)
+
+    # --selfcheck：构造一遍主窗口就退出，不进事件循环。
+    # 用来在 CI 上直接运行打包好的 exe —— 打包产物能不能起来，
+    # 只有真的运行它才知道。入口脚本的相对导入问题就是这么漏出去的：
+    # 源码跑得好好的，exe 一启动就 ImportError。
+    selfcheck = "--selfcheck" in args
+    if selfcheck:
+        args.remove("--selfcheck")
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+    app = QApplication(args)
     app.setApplicationName("iFastDrop")
     app.setWindowIcon(app_icon())
     window = MainWindow()
+
+    if selfcheck:
+        report = "\n".join(
+            [
+                f"selfcheck ok: {window.windowTitle()}",
+                f"  图标 {'已加载' if not window.windowIcon().isNull() else '缺失'}",
+                f"  {window.effective_label.text()}",
+            ]
+        )
+        print(report)
+        # --windowed 打出来的 exe 没有控制台，sys.stdout 是 None，print 会被静默丢掉。
+        # 所以结果同时写一份到文件，CI 才看得到自检到底检了什么。
+        out = os.environ.get("IFASTDROP_SELFCHECK_OUT")
+        if out:
+            try:
+                Path(out).write_text(report + "\n", encoding="utf-8")
+            except OSError:
+                pass
+        return 0
+
     window.show()
     return app.exec()
 

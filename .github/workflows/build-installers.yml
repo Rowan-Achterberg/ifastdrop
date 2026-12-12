@@ -87,9 +87,28 @@ jobs:
             --hidden-import ifastdrop.gui `
             --distpath dist\${{ matrix.arch }} `
             --workpath build\${{ matrix.arch }} `
-            ifastdrop\__main__.py
+            run_ifastdrop.py
           if (-not (Test-Path "dist\${{ matrix.arch }}\iFastDrop.exe")) { throw "没生成 exe" }
           "{0:N1} MB" -f ((Get-Item "dist\${{ matrix.arch }}\iFastDrop.exe").Length / 1MB)
+
+      - name: 跑一遍打出来的 exe
+        shell: pwsh
+        # 源码能跑不等于 exe 能跑。第一版拿 ifastdrop/__main__.py 当入口打包，
+        # PyInstaller 把它当普通脚本执行，相对导入直接 ImportError ——
+        # 全套 CI 都是绿的，用户双击才发现起不来。所以这一步必须有。
+        #
+        # --windowed 的 exe 出错时会弹对话框等人点，CI 上没人点，
+        # 所以用超时包住：超时就是失败。
+        run: |
+          $env:IFASTDROP_SELFCHECK_OUT = "$PWD\selfcheck.txt"
+          $exe = "dist\${{ matrix.arch }}\iFastDrop.exe"
+          $p = Start-Process -FilePath $exe -ArgumentList "--selfcheck" -PassThru -NoNewWindow
+          if (-not $p.WaitForExit(90000)) {
+            $p.Kill()
+            throw "exe 启动后 90 秒没退出 —— 多半是卡在未捕获异常的对话框上"
+          }
+          if ($p.ExitCode -ne 0) { throw "exe 自检失败，退出码 $($p.ExitCode)" }
+          if (Test-Path selfcheck.txt) { Get-Content selfcheck.txt } else { throw "自检没有写出报告" }
 
       - name: 装 Inno Setup
         shell: pwsh
