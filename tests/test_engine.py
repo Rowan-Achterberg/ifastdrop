@@ -18,7 +18,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from ifastdrop import backend, engine  # noqa: E402
 from ifastdrop.backend import Target, TargetKind  # noqa: E402
+from ifastdrop.console import enable_utf8_console  # noqa: E402
 from ifastdrop.device_info import LinkProfile  # noqa: E402
+
+# 测试会打印中文结果。Windows 控制台默认不是 UTF-8，不切的话
+# print 会抛 UnicodeEncodeError，让通过了的测试报成 ERROR。
+enable_utf8_console()
 
 #: 每个 AFC 请求的模拟往返。测吞吐时要把它调大，否则量到的是模拟层自己的
 #: CPU 开销而不是引擎的并发能力 —— 真机上一次往返远比模拟层的几十微秒昂贵。

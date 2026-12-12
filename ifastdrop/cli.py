@@ -14,6 +14,7 @@ import asyncio
 import sys
 
 from . import backend
+from .console import enable_utf8_console
 from .device_info import PROFILES, PROFILE_AUTO, verdict_from_measurement
 from .engine import Progress, TransferEngine, benchmark, build_jobs
 
@@ -182,6 +183,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # 必须在任何中文输出之前做，否则 cmd.exe 里第一条提示就会抛 UnicodeEncodeError
+    enable_utf8_console()
     args = build_parser().parse_args(argv)
     return asyncio.run(args.func(args))
 

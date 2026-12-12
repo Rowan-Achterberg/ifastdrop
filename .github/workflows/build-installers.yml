@@ -10,6 +10,12 @@ on:
 permissions:
   contents: write
 
+env:
+  # Windows runner 的控制台代码页是 cp1252，中文输出会抛 UnicodeEncodeError。
+  # 程序和测试自己也会切 UTF-8，这里再兜一层，覆盖到子进程的输出。
+  PYTHONIOENCODING: utf-8
+  PYTHONUTF8: "1"
+
 jobs:
   build:
     name: ${{ matrix.arch }}
