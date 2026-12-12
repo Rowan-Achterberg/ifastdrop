@@ -58,10 +58,16 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 #endif
 
-[Languages]
-; Inno Setup 本体只自带 Default.isl（英文），中文需要额外的 .isl。
+; Inno Setup 本体只自带 Default.isl（英文），简体中文要额外的 .isl。
 ; 存在就用，不存在就退回英文 —— 不能因为少一个翻译文件就打不出包。
-#if FileExists(AddBackslash(CompilerPath) + "Languages\ChineseSimplified.isl")
+; 注意：条件必须同时罩住 [Languages] 和 [CustomMessages]。
+; 只罩前者的话，zh.XXX 会变成没有对应语言的孤儿条目，
+; 编译直接报 Unknown language name "zh"。
+#define ChineseIsl AddBackslash(CompilerPath) + "Languages\ChineseSimplified.isl"
+#define HaveChinese FileExists(ChineseIsl)
+
+[Languages]
+#if HaveChinese
 Name: "zh"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 #endif
 Name: "en"; MessagesFile: "compiler:Default.isl"
@@ -86,7 +92,9 @@ en.WelcomeLabel2=This will install {#MyAppName} {#MyVersion} ({#MyArch}) on your
 
 [CustomMessages]
 en.ArmDriverNote=This is an ARM64 PC. Apple's iPhone USB driver is x64-only and cannot be emulated, so your iPhone may not be detected at all. Check whether the "Apple Devices" app itself can see your iPhone before blaming iFastDrop.
+#if HaveChinese
 zh.ArmDriverNote=这是一台 ARM64 电脑。Apple 的 iPhone USB 驱动只有 x64 版本，而 Windows 驱动无法被模拟执行，所以 iPhone 可能根本无法被识别。先确认「Apple 设备」应用本身能不能看到你的 iPhone，再判断是否是 iFastDrop 的问题。
+#endif
 
 [Code]
 function InitializeSetup(): Boolean;

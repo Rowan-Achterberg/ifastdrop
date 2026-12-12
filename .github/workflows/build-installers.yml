@@ -96,6 +96,18 @@ jobs:
         # ISCC 是 x86 程序，在 arm64 runner 上通过模拟执行，没问题
         run: choco install innosetup -y --no-progress
 
+      - name: 取简体中文语言包（拿不到就用英文向导）
+        shell: pwsh
+        # Inno Setup 本体不带简体中文。拿得到就用，拿不到不算失败：
+        # .iss 里是条件编译，少了这个文件只是向导变英文，照样出包。
+        continue-on-error: true
+        run: |
+          $dir = "${env:ProgramFiles(x86)}\Inno Setup 6\Languages"
+          if (-not (Test-Path $dir)) { $dir = "$env:ProgramFiles\Inno Setup 6\Languages" }
+          $url = "https://raw.githubusercontent.com/jrsoftware/issrc/main/Files/Languages/Unofficial/ChineseSimplified.isl"
+          Invoke-WebRequest -Uri $url -OutFile "$dir\ChineseSimplified.isl" -UseBasicParsing
+          Write-Host "中文语言包已就位：$dir\ChineseSimplified.isl"
+
       - name: 生成安装包
         shell: pwsh
         run: |
