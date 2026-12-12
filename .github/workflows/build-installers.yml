@@ -154,11 +154,22 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: 创建 Release 并上传两个安装包
+      - name: 创建或更新 Release，挂上两个安装包
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           ls -la artifacts
+
+          # Release 可能已经存在：在网页上「Draft a new release」建 tag 时，
+          # tag 一推就触发了本流程，而 Release 已经被网页建好了。
+          # 这种情况下 create 会直接失败，所以存在就改成上传。
+          if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "Release 已存在，直接上传安装包"
+            gh release upload "${GITHUB_REF_NAME}" artifacts/*.exe \
+              --repo "${GITHUB_REPOSITORY}" --clobber
+            exit 0
+          fi
+
           gh release create "${GITHUB_REF_NAME}" artifacts/*.exe \
             --repo "${GITHUB_REPOSITORY}" \
             --title "iFastDrop ${GITHUB_REF_NAME}" \
