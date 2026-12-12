@@ -80,9 +80,9 @@ class FakeAfc:
     async def pwrite(self, handle: int, data: bytes, offset: int, chunk_size: int) -> None:
         # 和真实实现一样按 chunk_size 切分，每片一次往返
         for start in range(0, len(data), chunk_size):
-            began = time.monotonic()
+            began = time.perf_counter()
             await self._rt()
-            self.events.append((began, time.monotonic()))
+            self.events.append((began, time.perf_counter()))
             piece = data[start : start + chunk_size]
             buf = self.store[self._handles[handle]]
             end = offset + start + len(piece)
@@ -119,7 +119,15 @@ class NoPwriteAfc(FakeAfc):
 
 
 def measure_concurrency(events: list[tuple[float, float]]) -> tuple[float, float]:
-    """从 (开始, 结束) 时间戳算平均并发度与跨度。"""
+    """从 (开始, 结束) 时间戳算平均并发度与跨度。
+
+    时间戳必须来自 ``time.perf_counter()``：Windows 上 ``time.monotonic()``
+    走 GetTickCount64，粒度 15.6 ms。并发一旦真的生效，整个写入阶段就会落进
+    一个时钟滴答里，所有事件的时长都量成 0，并发度恒等于 1 ——
+    引擎越快，测出来的数字反而越难看。CI 上就是这么挂的。
+    """
+    if not events:
+        return 0.0, 0.0
     busy = sum(end - start for start, end in events)
     span = max(e for _, e in events) - min(s for s, _ in events)
     return (busy / span if span > 0 else 0.0), span
@@ -167,9 +175,9 @@ class EngineTests(unittest.TestCase):
             profile=profile,
             memory_budget=256 << 20,
         )
-        started = time.monotonic()
+        started = time.perf_counter()
         result = asyncio.run(eng.run(jobs))
-        return result, time.monotonic() - started, jobs
+        return result, time.perf_counter() - started, jobs
 
     # -- 测试 -------------------------------------------------------------
 
@@ -205,12 +213,19 @@ class EngineTests(unittest.TestCase):
 
         print()
         for depth, (elapsed, concurrency, span) in results.items():
+            rate = size / span / 1024 / 1024 if span > 0 else float("inf")
             print(
                 f"  depth={depth:<3d} 写入阶段 {span*1000:6.0f} ms  "
                 f"（含启动 {elapsed*1000:6.0f} ms）  "
                 f"平均并发 {concurrency:4.1f}  "
-                f"吞吐 {size / span / 1024 / 1024:6.1f} MB/s"
+                f"吞吐 {rate:6.1f} MB/s"
             )
+
+        # 跨度小到接近时钟分辨率，说明量到的是噪声而不是引擎行为，
+        # 这时候与其报一个假的倍数，不如直接说测不了
+        self.assertGreater(
+            results[16][2], 1e-4, "写入阶段跨度太小，计时不可信（时钟分辨率问题？）"
+        )
 
         # 比的是写入阶段，不是总耗时：探测 + 建目录 + fopen 这些固定往返
         # 在只传 24 MB 时占了大头，会把倍数压扁，掩盖要测的东西。

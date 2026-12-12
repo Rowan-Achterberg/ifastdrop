@@ -175,7 +175,7 @@ class TransferEngine:
         if not jobs:
             return self._progress
 
-        self._started_at = time.monotonic()
+        self._started_at = time.perf_counter()
         chunk = self.profile.chunk_size
         # 内存预算说了算，不能被 depth 架空：原来写的是 max(depth, budget//chunk)，
         # 于是 depth 一调高预算就形同虚设。至少留 2 个槽保证总能推进。
@@ -236,7 +236,7 @@ class TransferEngine:
                     await service.aclose()
             executor.shutdown(wait=False)
 
-        self._progress.elapsed = time.monotonic() - self._started_at
+        self._progress.elapsed = time.perf_counter() - self._started_at
         if self._progress.elapsed > 0:
             self._progress.speed_mbps = (
                 self._progress.bytes_done / self._progress.elapsed / 1024 / 1024
@@ -427,7 +427,7 @@ class TransferEngine:
             raise errors[0]
 
     async def _add_bytes(self, count: int) -> None:
-        now = time.monotonic()
+        now = time.perf_counter()
         async with self._lock:
             self._progress.bytes_done += count
             self._samples.append((now, count))
@@ -441,7 +441,7 @@ class TransferEngine:
         while True:
             await asyncio.sleep(0.15)
             async with self._lock:
-                now = time.monotonic()
+                now = time.perf_counter()
                 if len(self._samples) >= 2:
                     span = now - self._samples[0][0]
                     moved = sum(c for _, c in self._samples)
@@ -483,7 +483,7 @@ async def benchmark(
 
     afc = await open_afc(lockdown, target)
     moved = 0
-    started = time.monotonic()
+    started = time.perf_counter()
     try:
         handle = await afc.fopen(remote, "w")
         with contextlib.suppress(Exception):
@@ -503,7 +503,7 @@ async def benchmark(
                 await asyncio.gather(*batch)
                 moved = offset
                 if on_progress is not None:
-                    elapsed = time.monotonic() - started
+                    elapsed = time.perf_counter() - started
                     on_progress(
                         Progress(
                             files_total=1,
@@ -522,5 +522,5 @@ async def benchmark(
         with contextlib.suppress(Exception):
             await afc.aclose()
 
-    elapsed = time.monotonic() - started
+    elapsed = time.perf_counter() - started
     return moved / elapsed / 1024 / 1024 if elapsed > 0 else 0.0
