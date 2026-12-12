@@ -383,5 +383,41 @@ class VisibilityTests(unittest.TestCase):
         with_apps = backend.visibility_warning(self.MEDIA, "/Music", True)
         self.assertIn("落点", with_apps)
 
+class TargetRootTests(unittest.TestCase):
+    """App 落点必须从 /Documents 起步。
+
+    VendDocuments 模式下 afcd 只开放 Documents 子树，容器根目录 / 是
+    PERM_DENIED —— 真机上就是这么炸的：切到 VLC 直接弹
+    READ_DIR failed with status: 10 (AFC status PERM_DENIED)。
+    """
+
+    def test_media_starts_at_root(self):
+        self.assertEqual(Target(TargetKind.MEDIA, "媒体").root_path, "/")
+
+    def test_app_documents_only_starts_at_documents(self):
+        t = Target(TargetKind.APP, "VLC", bundle_id="org.videolan.vlc-ios")
+        self.assertTrue(t.documents_only)
+        self.assertEqual(t.root_path, "/Documents")
+
+    def test_app_whole_container_starts_at_root(self):
+        t = Target(
+            TargetKind.APP, "VLC", bundle_id="org.videolan.vlc-ios",
+            documents_only=False,
+        )
+        self.assertEqual(t.root_path, "/")
+
+    def test_container_mode_warns_outside_documents(self):
+        t = Target(
+            TargetKind.APP, "VLC", bundle_id="org.videolan.vlc-ios",
+            documents_only=False,
+        )
+        self.assertEqual(backend.visibility_warning(t, "/Documents", True), "")
+        self.assertEqual(backend.visibility_warning(t, "/Documents/片子", True), "")
+        for path in ("/", "/Library", "/tmp"):
+            self.assertTrue(
+                backend.visibility_warning(t, path, True).startswith("⚠"), path
+            )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

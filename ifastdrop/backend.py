@@ -21,6 +21,7 @@ iOS 上"把文件传到任意文件夹"这件事有硬性限制，必须先说�
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import posixpath
 from dataclasses import dataclass, field
 from enum import Enum
@@ -43,6 +44,9 @@ from .device_info import (
 
 #: 媒体目录里值得直接列出来的常用子目录
 MEDIA_SHORTCUTS = ["/DCIM", "/Downloads", "/Books", "/Recordings", "/PublicStaging"]
+
+#: VendDocuments 模式下唯一可访问的子树
+DOCUMENTS_ROOT = "/Documents"
 
 #: Windows 上最常见的失败：没装 Apple Devices，usbmux 服务根本不存在。
 #: pymobiledevice3 只会抛一个英文异常，对用户毫无指导意义，所以翻译一下。
@@ -85,6 +89,19 @@ class Target:
     @property
     def key(self) -> str:
         return f"{self.kind.value}:{self.bundle_id or ''}"
+
+    @property
+    def root_path(self) -> str:
+        """这个落点应该从哪个目录开始浏览。
+
+        house_arrest 用 VendDocuments 时，afcd 只开放容器里的 Documents 子树，
+        容器根目录 ``/`` 会直接返回 PERM_DENIED —— 所以 App 落点必须从
+        ``/Documents`` 起步，不能跟媒体目录一样从 ``/`` 开始。
+        （pymobiledevice3 自己的 AfcShell 也是这么处理的。）
+        """
+        if self.kind is TargetKind.APP and self.documents_only:
+            return DOCUMENTS_ROOT
+        return "/"
 
     @property
     def hint(self) -> str:
@@ -219,10 +236,19 @@ def visibility_warning(target: Target, path: str, has_app_targets: bool) -> str:
 
     返回空字符串表示没问题。
     """
-    if target.kind is TargetKind.APP:
-        return ""
-
     normalized = "/" + path.strip("/")
+
+    if target.kind is TargetKind.APP:
+        if target.documents_only:
+            return ""
+        # 退到了 VendContainer：整个容器都能写，但「文件」App 只显示 Documents，
+        # 放到 Library/ 或 tmp/ 里一样是找不到的
+        if normalized == DOCUMENTS_ROOT or normalized.startswith(DOCUMENTS_ROOT + "/"):
+            return ""
+        return (
+            "⚠ 「文件」App 只显示这个 App 的 Documents 目录，"
+            "放在容器的其他位置看不到。请进入 Documents 再传。"
+        )
     if normalized == "/DCIM" or normalized.startswith("/DCIM/"):
         return "只有照片和视频可能被「照片」App 识别（取决于 iOS 版本），其他类型的文件放这里看不到。"
 
@@ -263,6 +289,42 @@ async def list_dir(afc: AfcService, path: str) -> list[Entry]:
         entries.append(Entry(name, is_dir, size))
     entries.sort(key=lambda e: e.sort_key)
     return entries
+
+
+async def open_and_list(
+    lockdown: LockdownServiceProvider, target: Target
+) -> tuple[AfcService, Target, str, list[Entry]]:
+    """打开落点并列出它的起始目录。
+
+    App 落点有两种开法，这里按顺序退让：
+
+    1. VendDocuments + ``/Documents`` —— 正常情况。只开放 Documents 子树，
+       也正是「文件」App 里能看到的那部分。
+    2. VendContainer + ``/`` —— 万一某个 App 的 Documents 不可访问，
+       退一步整个容器打开，至少让人能看、能传。
+
+    返回实际生效的 target（可能已经从 1 退到 2），以及起始路径和内容。
+    """
+    attempts: list[Target] = [target]
+    if target.kind is TargetKind.APP and target.documents_only:
+        fallback = Target(
+            target.kind, target.label, target.bundle_id, documents_only=False
+        )
+        attempts.append(fallback)
+
+    last_error: BaseException | None = None
+    for candidate in attempts:
+        afc = await open_afc(lockdown, candidate)
+        try:
+            path = candidate.root_path
+            return afc, candidate, path, await list_dir(afc, path)
+        except Exception as exc:
+            last_error = exc
+            with contextlib.suppress(Exception):
+                await afc.aclose()
+
+    assert last_error is not None
+    raise last_error
 
 
 async def ensure_dir(afc: AfcService, path: str) -> None:

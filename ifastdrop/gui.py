@@ -104,6 +104,7 @@ class Signals(QObject):
     finished = Signal(object)
     bench_done = Signal(float)
     error = Signal(str)
+    browse_failed = Signal(str)
     status = Signal(str)
 
 
@@ -275,6 +276,7 @@ class MainWindow(QMainWindow):
         self.lockdown = None
         self.browse_afc = None
         self.cwd = "/"
+        self.browse_root = "/"
         self.engine: TransferEngine | None = None
         self.busy = False
 
@@ -448,6 +450,7 @@ class MainWindow(QMainWindow):
         self.signals.finished.connect(self.on_finished)
         self.signals.bench_done.connect(self.on_bench_done)
         self.signals.error.connect(self.on_error)
+        self.signals.browse_failed.connect(self.on_browse_failed)
         self.signals.status.connect(self.statusBar().showMessage)
 
         self.apply_profile_preset(self.profile_combo.currentText())
@@ -596,7 +599,6 @@ class MainWindow(QMainWindow):
         if target is None or self.lockdown is None:
             return
         self.target_hint.setText(target.hint)
-        self.cwd = "/"
 
         async def reopen():
             if self.browse_afc is not None:
@@ -605,13 +607,24 @@ class MainWindow(QMainWindow):
                 except Exception:
                     pass
                 self.browse_afc = None
-            self.browse_afc = await backend.open_afc(self.lockdown, target)
-            return await backend.list_dir(self.browse_afc, self.cwd)
+            afc, effective, path, entries = await backend.open_and_list(
+                self.lockdown, target
+            )
+            self.browse_afc = afc
+            # 落点可能已经从 VendDocuments 退到 VendContainer，记下实际生效的那个，
+            # 后续传输必须用同一种开法，否则路径对不上
+            self.targets[index] = effective
+            self.browse_root = path
+            return entries, path
+
+        def done(result):
+            entries, path = result
+            self.signals.listing.emit(entries, path)
 
         self.runner.submit_with_callbacks(
             reopen(),
-            on_done=lambda entries: self.signals.listing.emit(entries, self.cwd),
-            on_error=lambda exc: self.signals.error.emit(f"打开落点失败：\n{exc}"),
+            on_done=done,
+            on_error=lambda exc: self.signals.browse_failed.emit(f"打开落点失败：\n{exc}"),
         )
 
     def reload_listing(self) -> None:
@@ -636,7 +649,9 @@ class MainWindow(QMainWindow):
             item.setData(ROLE_IS_DIR, entry.is_dir)
             item.setData(ROLE_NAME, entry.name)
             self.remote_list.addItem(item)
-        self.up_btn.setEnabled(path not in ("/", ""))
+        self.up_btn.setEnabled(
+            path.rstrip("/") != self.browse_root.rstrip("/") and path not in ("/", "")
+        )
 
         target = self.current_target()
         warning = ""
@@ -664,9 +679,14 @@ class MainWindow(QMainWindow):
         )
 
     def go_up(self) -> None:
-        if self.cwd in ("/", ""):
+        # 不能退到 browse_root 之上：VendDocuments 模式下容器根目录是
+        # PERM_DENIED 的，退上去只会弹一个没意义的错误
+        if self.cwd.rstrip("/") == self.browse_root.rstrip("/") or self.cwd in ("/", ""):
             return
-        self.navigate(posixpath.dirname(self.cwd.rstrip("/")) or "/")
+        parent = posixpath.dirname(self.cwd.rstrip("/")) or "/"
+        if len(parent) < len(self.browse_root.rstrip("/")):
+            parent = self.browse_root
+        self.navigate(parent)
 
     def make_dir(self) -> None:
         if self.browse_afc is None:
@@ -837,6 +857,18 @@ class MainWindow(QMainWindow):
         self.reload_listing()
 
     # -- 收尾 -------------------------------------------------------------
+
+    def on_browse_failed(self, message: str) -> None:
+        """打不开落点时，必须把上一个落点的内容清掉。
+
+        否则界面上还列着上一次浏览的东西，用户会以为那就是当前落点的内容 ——
+        真实踩过一次：切到 VLC 失败后，屏幕上仍然是媒体目录的文件。
+        """
+        self.remote_list.clear()
+        self.path_label.setText("—")
+        self.drop_zone.set_ready(False)
+        self.up_btn.setEnabled(False)
+        self.on_error(message)
 
     def on_error(self, message: str) -> None:
         self.busy = False
