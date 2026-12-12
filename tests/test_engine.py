@@ -341,11 +341,18 @@ class EngineTests(unittest.TestCase):
 
         async def drive():
             task = asyncio.create_task(eng.run(jobs))
-            await asyncio.sleep(0.03)
+            # 等到真的开始写入了再取消。原来是固定睡 30ms，
+            # 但 Windows 上 asyncio.sleep 的粒度是 15.6ms，这 30ms 可能
+            # 整段落在启动阶段（探测 + 建目录），取消时文件还没开始传，
+            # 于是没有半截文件可删，测的就不是要测的东西了。
+            deadline = time.perf_counter() + 5.0
+            while eng.progress.bytes_done == 0 and time.perf_counter() < deadline:
+                await asyncio.sleep(0.001)
             eng.cancel()
             return await task
 
         result = asyncio.run(drive())
+        self.assertGreater(result.bytes_done, 0, "应该已经开始写入")
         self.assertLess(result.bytes_done, 48 * 1024 * 1024)
         # 取消留下的是一个大小正确、内容有空洞的文件（ftruncate 预占了大小），
         # 目录里看着和正常文件一模一样，播放器却解析不了 —— 必须删掉
