@@ -1,0 +1,328 @@
+"""用模拟 AFC 验证引擎行为。
+
+没有真机也能验证最关键的那件事：**流水线是否真的把往返延迟藏起来了**。
+模拟 AFC 给每个请求固定注入往返延迟，于是墙上时间直接反映了并发度。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from ifastdrop import backend, engine  # noqa: E402
+from ifastdrop.backend import Target, TargetKind  # noqa: E402
+from ifastdrop.device_info import LinkProfile  # noqa: E402
+
+#: 每个 AFC 请求的模拟往返。测吞吐时要把它调大，否则量到的是模拟层自己的
+#: CPU 开销而不是引擎的并发能力 —— 真机上一次往返远比模拟层的几十微秒昂贵。
+RTT = 0.002
+
+
+class FakeAfc:
+    """只实现引擎用到的那几个 AFC 操作，每个操作睡 RTT。"""
+
+    def __init__(
+        self,
+        store: dict[str, bytearray],
+        stats: dict[str, int],
+        rtt: float | None = None,
+        events: list[tuple[float, float]] | None = None,
+    ) -> None:
+        self.store = store
+        self.stats = stats
+        self.rtt = RTT if rtt is None else rtt
+        self.events = events if events is not None else []
+        self._handles: dict[int, str] = {}
+        self._next = 1
+        self.dirs: set[str] = {"/"}
+
+    async def _rt(self) -> None:
+        self.stats["ops"] = self.stats.get("ops", 0) + 1
+        peak = self.stats
+        peak["inflight"] = peak.get("inflight", 0) + 1
+        peak["peak_inflight"] = max(peak.get("peak_inflight", 0), peak["inflight"])
+        try:
+            await asyncio.sleep(self.rtt)
+        finally:
+            peak["inflight"] -= 1
+
+    async def fopen(self, path: str, mode: str = "r") -> int:
+        await self._rt()
+        handle = self._next
+        self._next += 1
+        self._handles[handle] = path
+        if "w" in mode:
+            self.store[path] = bytearray()
+        return handle
+
+    async def fclose(self, handle: int) -> None:
+        await self._rt()
+        self._handles.pop(handle, None)
+
+    async def ftruncate(self, handle: int, size: int) -> None:
+        await self._rt()
+        buf = self.store[self._handles[handle]]
+        if len(buf) < size:
+            buf.extend(b"\x00" * (size - len(buf)))
+
+    async def pwrite(self, handle: int, data: bytes, offset: int, chunk_size: int) -> None:
+        # 和真实实现一样按 chunk_size 切分，每片一次往返
+        for start in range(0, len(data), chunk_size):
+            began = time.monotonic()
+            await self._rt()
+            self.events.append((began, time.monotonic()))
+            piece = data[start : start + chunk_size]
+            buf = self.store[self._handles[handle]]
+            end = offset + start + len(piece)
+            if len(buf) < end:
+                buf.extend(b"\x00" * (end - len(buf)))
+            buf[offset + start : end] = piece
+
+    async def fwrite(self, handle: int, data: bytes, chunk_size: int) -> None:
+        for start in range(0, len(data), chunk_size):
+            await self._rt()
+            self.store[self._handles[handle]].extend(data[start : start + chunk_size])
+
+    async def rm(self, path: str) -> None:
+        await self._rt()
+        self.store.pop(path, None)
+
+    async def isdir(self, path: str) -> bool:
+        await self._rt()
+        return path in self.dirs
+
+    async def makedirs(self, path: str) -> None:
+        await self._rt()
+        self.dirs.add(path)
+
+    async def aclose(self) -> None:
+        return None
+
+
+class NoPwriteAfc(FakeAfc):
+    """模拟不支持 FILE_WRITE_OFFSET 的设备，用来验证降级路径。"""
+
+    async def pwrite(self, handle: int, data: bytes, offset: int, chunk_size: int) -> None:
+        raise RuntimeError("FILE_WRITE_OFFSET unsupported")
+
+
+def measure_concurrency(events: list[tuple[float, float]]) -> tuple[float, float]:
+    """从 (开始, 结束) 时间戳算平均并发度与跨度。"""
+    busy = sum(end - start for start, end in events)
+    span = max(e for _, e in events) - min(s for s, _ in events)
+    return (busy / span if span > 0 else 0.0), span
+
+
+class EngineTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.store: dict[str, bytearray] = {}
+        self.stats: dict[str, int] = {}
+        self._orig_open_afc = backend.open_afc
+        self._fake_cls = FakeAfc
+        self.rtt: float | None = None
+        # 探测结果是按落点全局缓存的，测试之间必须清掉，
+        # 否则降级测试会拿到上一个测试缓存下来的「支持 pwrite」
+        engine._PWRITE_SUPPORT.clear()
+
+        self.events: list[tuple[float, float]] = []
+
+        async def fake_open_afc(lockdown, target):  # noqa: ARG001
+            return self._fake_cls(self.store, self.stats, self.rtt, self.events)
+
+        backend.open_afc = fake_open_afc
+        engine.open_afc = fake_open_afc
+
+    def tearDown(self) -> None:
+        backend.open_afc = self._orig_open_afc
+        engine.open_afc = self._orig_open_afc
+        self.tmp.cleanup()
+
+    # -- 工具 -------------------------------------------------------------
+
+    def _make_file(self, name: str, size: int) -> Path:
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(os.urandom(size))
+        return path
+
+    def _run(self, paths: list[str], profile: LinkProfile, remote="/Downloads"):
+        jobs = engine.build_jobs(paths, remote)
+        eng = engine.TransferEngine(
+            lockdown=None,
+            target=Target(TargetKind.MEDIA, "fake"),
+            profile=profile,
+            memory_budget=256 << 20,
+        )
+        started = time.monotonic()
+        result = asyncio.run(eng.run(jobs))
+        return result, time.monotonic() - started, jobs
+
+    # -- 测试 -------------------------------------------------------------
+
+    def test_content_is_written_correctly(self):
+        """内容必须逐字节一致 —— 乱序并发写最容易在这里出错。"""
+        src = self._make_file("movie.bin", 9 * 1024 * 1024 + 12345)
+        profile = LinkProfile("t", 1 << 20, 6, 2, 4)
+        result, _, _ = self._run([str(src)], profile)
+
+        self.assertEqual(result.failures, [])
+        written = bytes(self.store["/Downloads/movie.bin"])
+        self.assertEqual(written, src.read_bytes())
+
+    def test_pipelining_actually_hides_latency(self):
+        """单文件内把往返延迟藏起来：depth 调高，并发度和吞吐都要跟着上去。
+
+        往返设成 10 ms（接近真机上一次 AFC 往返的量级），
+        这样量到的是引擎的并发能力，而不是模拟层自己的 CPU 开销。
+        """
+        self.rtt = 0.010
+        size = 24 * 1024 * 1024
+        src = self._make_file("big.bin", size)
+        results = {}
+
+        for depth in (1, 4, 16):
+            self.store.clear()
+            self.events.clear()
+            _, elapsed, _ = self._run(
+                [str(src)], LinkProfile(f"d{depth}", 1 << 20, depth, 1, 1)
+            )
+            concurrency, span = measure_concurrency(self.events)
+            results[depth] = (elapsed, concurrency, span)
+
+        print()
+        for depth, (elapsed, concurrency, span) in results.items():
+            print(
+                f"  depth={depth:<3d} 写入阶段 {span*1000:6.0f} ms  "
+                f"（含启动 {elapsed*1000:6.0f} ms）  "
+                f"平均并发 {concurrency:4.1f}  "
+                f"吞吐 {size / span / 1024 / 1024:6.1f} MB/s"
+            )
+
+        # 比的是写入阶段，不是总耗时：探测 + 建目录 + fopen 这些固定往返
+        # 在只传 24 MB 时占了大头，会把倍数压扁，掩盖要测的东西。
+        speedup = results[1][2] / results[16][2]
+        print(f"  depth 1 → 16 写入阶段提速 {speedup:.1f}×")
+
+        self.assertGreater(speedup, 5.0)
+        # 并发度必须随 depth 真的上去 —— 这是比墙上时间更直接的证据
+        self.assertLess(results[1][1], 1.5)
+        self.assertGreater(results[16][1], 8.0)
+        self.assertGreater(results[16][1], results[4][1])
+
+    def test_many_small_files_use_cross_file_concurrency(self):
+        """小文件的成本全在 fopen/fclose 往返，并发度要体现在耗时上。"""
+        for i in range(120):
+            self._make_file(f"small/{i:03d}.txt", 4096)
+        folder = str(self.root / "small")
+
+        _, slow_elapsed, _ = self._run(
+            [folder], LinkProfile("seq", 1 << 20, 1, 1, 1)
+        )
+        self.store.clear()
+        _, fast_elapsed, _ = self._run(
+            [folder], LinkProfile("par", 1 << 20, 1, 2, 24)
+        )
+
+        speedup = slow_elapsed / fast_elapsed
+        print(
+            f"  120 个小文件：并发 1 {slow_elapsed*1000:.0f}ms → "
+            f"并发 24 {fast_elapsed*1000:.0f}ms，提速 {speedup:.1f}×"
+        )
+        self.assertGreater(speedup, 4.0)
+
+    def test_falls_back_when_pwrite_unsupported(self):
+        """设备不支持按偏移写时，必须降级而不是整批失败。"""
+        self._fake_cls = NoPwriteAfc
+        src = self._make_file("fallback.bin", 6 * 1024 * 1024)
+        profile = LinkProfile("t", 1 << 20, 8, 2, 4)
+        result, _, _ = self._run([str(src)], profile)
+
+        self.assertEqual(result.failures, [])
+        self.assertEqual(
+            bytes(self.store["/Downloads/fallback.bin"]), src.read_bytes()
+        )
+        print("  降级路径：pwrite 不可用时改走顺序 fwrite，内容仍然正确")
+
+    def test_directory_structure_is_preserved(self):
+        """拖文件夹要连目录结构一起过去。"""
+        self._make_file("album/a.jpg", 1024)
+        self._make_file("album/sub/b.jpg", 2048)
+        self._make_file("album/sub/deep/c.jpg", 512)
+
+        result, _, jobs = self._run([str(self.root / "album")], LinkProfile("t", 1 << 20, 4, 1, 4))
+        self.assertEqual(result.failures, [])
+        self.assertEqual(len(jobs), 3)
+        self.assertIn("/Downloads/album/a.jpg", self.store)
+        self.assertIn("/Downloads/album/sub/b.jpg", self.store)
+        self.assertIn("/Downloads/album/sub/deep/c.jpg", self.store)
+
+    def test_memory_budget_caps_inflight(self):
+        """内存预算必须真的限制在途块数，否则调高并发会吃爆内存。"""
+        src = self._make_file("huge.bin", 64 * 1024 * 1024)
+        jobs = engine.build_jobs([str(src)], "/Downloads")
+        chunk = 1 << 20
+        budget = 8 * chunk  # 只允许 8 块在途
+
+        eng = engine.TransferEngine(
+            lockdown=None,
+            target=Target(TargetKind.MEDIA, "fake"),
+            profile=LinkProfile("t", chunk, 32, 1, 1),
+            memory_budget=budget,
+        )
+        self.stats.clear()
+        asyncio.run(eng.run(jobs))
+        peak = self.stats["peak_inflight"]
+        print(f"  内存预算 8 块：实测峰值在途 {peak} 个请求")
+        # 预算 8 块 + probe/fopen 之类的零星操作，给一点余量
+        self.assertLessEqual(peak, 12)
+
+    def test_single_file_failure_does_not_abort_batch(self):
+        """一个文件失败不能拖垮整批。"""
+        good = self._make_file("good.bin", 1024)
+        missing = self.root / "gone.bin"
+        missing.write_bytes(b"x" * 1024)
+        jobs = engine.build_jobs([str(good), str(missing)], "/Downloads")
+        missing.unlink()  # 建好 job 之后删掉，模拟传输中文件消失
+
+        eng = engine.TransferEngine(
+            lockdown=None,
+            target=Target(TargetKind.MEDIA, "fake"),
+            profile=LinkProfile("t", 1 << 20, 4, 1, 4),
+        )
+        result = asyncio.run(eng.run(jobs))
+        self.assertEqual(len(result.failures), 1)
+        self.assertIn("/Downloads/good.bin", self.store)
+        print("  单文件失败已被隔离，其余文件照常完成")
+
+    def test_cancel_stops_early(self):
+        """取消要尽快停下，而不是把剩下的全传完。"""
+        src = self._make_file("cancelme.bin", 48 * 1024 * 1024)
+        jobs = engine.build_jobs([str(src)], "/Downloads")
+        eng = engine.TransferEngine(
+            lockdown=None,
+            target=Target(TargetKind.MEDIA, "fake"),
+            profile=LinkProfile("t", 1 << 20, 4, 1, 2),
+        )
+
+        async def drive():
+            task = asyncio.create_task(eng.run(jobs))
+            await asyncio.sleep(0.03)
+            eng.cancel()
+            return await task
+
+        result = asyncio.run(drive())
+        self.assertLess(result.bytes_done, 48 * 1024 * 1024)
+        print(f"  取消生效：只写了 {result.bytes_done / 1024 / 1024:.1f} MB 就停了")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
