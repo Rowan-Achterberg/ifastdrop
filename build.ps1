@@ -58,7 +58,6 @@ Write-Host "==> 打包 iFastDrop $version ($arch)" -ForegroundColor Cyan
     --hidden-import ifastdrop.gui `
     --distpath "dist\$arch" `
     --workpath "build\$arch" `
-    --specpath build `
     ifastdrop\__main__.py
 
 $exe = "dist\$arch\iFastDrop.exe"

@@ -87,7 +87,6 @@ jobs:
             --hidden-import ifastdrop.gui `
             --distpath dist\${{ matrix.arch }} `
             --workpath build\${{ matrix.arch }} `
-            --specpath build `
             ifastdrop\__main__.py
           if (-not (Test-Path "dist\${{ matrix.arch }}\iFastDrop.exe")) { throw "没生成 exe" }
           "{0:N1} MB" -f ((Get-Item "dist\${{ matrix.arch }}\iFastDrop.exe").Length / 1MB)
